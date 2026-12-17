@@ -41,6 +41,7 @@ struct StreamConfig {
     running: AtomicBool,
     force_keyframe: AtomicBool,
     window_title: RwLock<Option<String>>,
+    use_shared_memory: AtomicBool,
 }
 
 fn spawn_capture_and_encode_loop(cfg: Arc<StreamConfig>, tx: broadcast::Sender<Bytes>) {
@@ -51,6 +52,9 @@ fn spawn_capture_and_encode_loop(cfg: Arc<StreamConfig>, tx: broadcast::Sender<B
         let mut enc_w: u32 = 0;
         let mut enc_h: u32 = 0;
         let mut enc_bitrate: u32 = 0;
+
+        let shm_path = std::env::temp_dir().join("unity_webrtc_shm.bin");
+        let mut last_shm_frame_id: u64 = 0;
 
         while cfg.running.load(Ordering::Relaxed) {
             let target_fps = cfg.fps.load(Ordering::Relaxed).clamp(1, 144);
@@ -63,50 +67,100 @@ fn spawn_capture_and_encode_loop(cfg: Arc<StreamConfig>, tx: broadcast::Sender<B
                 continue;
             }
 
-            // 1. Захват конкретного окна (если задан window_title) или всего основного монитора
-            let title_filter = cfg.window_title.read().unwrap().clone();
-
-            let captured = if let Some(ref title_sub) = title_filter {
-                let needle = title_sub.to_lowercase();
-                let target_win = Window::all().ok().and_then(|wins| {
-                    wins.into_iter().find(|w| {
-                        !w.is_minimized().unwrap_or(true)
-                            && w.title()
-                                .map(|t| t.to_lowercase().contains(&needle))
-                                .unwrap_or(false)
-                    })
-                });
-
-                match target_win.and_then(|w| w.capture_image().ok()) {
-                    Some(img) => img,
-                    None => {
+            // 1. Получение кадра (Shared Memory из Unity -> Окно по заголовку -> Весь монитор)
+            let (src_w, src_h, rgba_bytes) = if cfg.use_shared_memory.load(Ordering::Relaxed) {
+                let file = match OpenOptions::new().read(true).write(true).open(&shm_path) {
+                    Ok(f) => f,
+                    Err(_) => {
                         thread::sleep(Duration::from_millis(50));
                         continue;
                     }
-                }
-            } else {
-                if fallback_monitor.is_none() {
-                    fallback_monitor = Monitor::all()
-                        .ok()
-                        .and_then(|m| m.into_iter().find(|mon| mon.is_primary().unwrap_or(false)));
+                };
+
+                if file.metadata().map(|m| m.len()).unwrap_or(0) < 16 {
+                    thread::sleep(Duration::from_millis(50));
+                    continue;
                 }
 
-                match fallback_monitor.as_ref().and_then(|m| m.capture_image().ok()) {
-                    Some(img) => img,
-                    None => {
-                        thread::sleep(Duration::from_millis(10));
+                let mmap = match unsafe { MmapOptions::new().map(&file) } {
+                    Ok(m) => m,
+                    Err(_) => {
+                        thread::sleep(Duration::from_millis(20));
                         continue;
                     }
-                }
-            };
+                };
 
-            let src_w = captured.width();
-            let src_h = captured.height();
-            if src_w < 16 || src_h < 16 {
-                thread::sleep(Duration::from_millis(20));
-                continue;
-            }
-            let rgba_bytes = captured.into_raw();
+                let frame_id = u64::from_le_bytes(mmap[0..8].try_into().unwrap());
+                if frame_id == 0 || frame_id == last_shm_frame_id {
+                    thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+
+                let w = u32::from_le_bytes(mmap[8..12].try_into().unwrap());
+                let h = u32::from_le_bytes(mmap[12..16].try_into().unwrap());
+                let expected_len = (w as usize) * (h as usize) * 4;
+
+                if w < 16 || h < 16 || mmap.len() < 16 + expected_len {
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
+                }
+
+                let mut buf = vec![0u8; expected_len];
+                buf.copy_from_slice(&mmap[16..16 + expected_len]);
+
+                // Проверяем, что Unity не перезаписала кадр в момент чтения (защита от tearing)
+                let frame_id_after = u64::from_le_bytes(mmap[0..8].try_into().unwrap());
+                if frame_id != frame_id_after {
+                    continue;
+                }
+
+                last_shm_frame_id = frame_id;
+                (w, h, buf)
+            } else {
+                let title_filter = cfg.window_title.read().unwrap().clone();
+
+                let captured = if let Some(ref title_sub) = title_filter {
+                    let needle = title_sub.to_lowercase();
+                    let target_win = Window::all().ok().and_then(|wins| {
+                        wins.into_iter().find(|w| {
+                            !w.is_minimized().unwrap_or(true)
+                                && w.title()
+                                    .map(|t| t.to_lowercase().contains(&needle))
+                                    .unwrap_or(false)
+                        })
+                    });
+
+                    match target_win.and_then(|w| w.capture_image().ok()) {
+                        Some(img) => img,
+                        None => {
+                            thread::sleep(Duration::from_millis(50));
+                            continue;
+                        }
+                    }
+                } else {
+                    if fallback_monitor.is_none() {
+                        fallback_monitor = Monitor::all().ok().and_then(|m| {
+                            m.into_iter().find(|mon| mon.is_primary().unwrap_or(false))
+                        });
+                    }
+
+                    match fallback_monitor.as_ref().and_then(|m| m.capture_image().ok()) {
+                        Some(img) => img,
+                        None => {
+                            thread::sleep(Duration::from_millis(10));
+                            continue;
+                        }
+                    }
+                };
+
+                let w = captured.width();
+                let h = captured.height();
+                if w < 16 || h < 16 {
+                    thread::sleep(Duration::from_millis(20));
+                    continue;
+                }
+                (w, h, captured.into_raw())
+            };
 
             let max_w = cfg.max_width.load(Ordering::Relaxed).clamp(320, 3840);
             let (dst_w, dst_h) = if src_w > max_w {
@@ -120,7 +174,7 @@ fn spawn_capture_and_encode_loop(cfg: Arc<StreamConfig>, tx: broadcast::Sender<B
 
             let target_bitrate = cfg.bitrate_bps.load(Ordering::Relaxed);
 
-            // Пересоздаём H.264 энкодер при изменении размеров окна/экрана или битрейта
+            // Пересоздаём H.264 энкодер при изменении разрешения или битрейта
             if encoder.is_none() || enc_w != dst_w || enc_h != dst_h || enc_bitrate != target_bitrate {
                 let config = EncoderConfig::new()
                     .set_bitrate_bps(target_bitrate)
@@ -216,7 +270,6 @@ fn spawn_capture_and_encode_loop(cfg: Arc<StreamConfig>, tx: broadcast::Sender<B
     });
 }
 
-
 #[pyclass]
 pub struct ScreenWebRTCServer {
     rt: Arc<Runtime>,
@@ -227,12 +280,13 @@ pub struct ScreenWebRTCServer {
 #[pymethods]
 impl ScreenWebRTCServer {
     #[new]
-    #[pyo3(signature = (fps=60, max_width=1920, quality=80, window_title=None))]
+    #[pyo3(signature = (fps=60, max_width=1920, quality=80, window_title=None, use_shared_memory=false))]
     pub fn new(
         fps: u32,
         max_width: u32,
         quality: u32,
         window_title: Option<String>,
+        use_shared_memory: bool,
     ) -> PyResult<Self> {
         let rt = Arc::new(
             Runtime::new().map_err(|e| PyRuntimeError::new_err(format!("Tokio error: {e}")))?,
@@ -245,6 +299,7 @@ impl ScreenWebRTCServer {
             running: AtomicBool::new(true),
             force_keyframe: AtomicBool::new(true),
             window_title: RwLock::new(window_title),
+            use_shared_memory: AtomicBool::new(use_shared_memory),
         });
 
         let (tx, _) = broadcast::channel::<Bytes>(8);
@@ -253,7 +308,7 @@ impl ScreenWebRTCServer {
         Ok(Self { rt, cfg, tx })
     }
 
-    #[pyo3(signature = (sdp, sdp_type, fps=60, max_width=1920, quality=80, window_title=None))]
+    #[pyo3(signature = (sdp, sdp_type, fps=60, max_width=1920, quality=80, window_title=None, use_shared_memory=None))]
     pub fn create_answer(
         &self,
         sdp: String,
@@ -262,9 +317,14 @@ impl ScreenWebRTCServer {
         max_width: u32,
         quality: u32,
         window_title: Option<String>,
+        use_shared_memory: Option<bool>,
     ) -> PyResult<String> {
         if sdp_type != "offer" {
             return Err(PyRuntimeError::new_err("Expected SDP type 'offer'"));
+        }
+
+        if let Some(shm) = use_shared_memory {
+            self.cfg.use_shared_memory.store(shm, Ordering::Relaxed);
         }
 
         if let Some(title) = window_title {
@@ -407,6 +467,11 @@ impl ScreenWebRTCServer {
         self.cfg.running.store(false, Ordering::Relaxed);
     }
 }
+
+
+
+
+
 
 
 #[pymodule]

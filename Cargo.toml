@@ -1,6 +1,6 @@
 [package]
 name = "rust-video-stream" # имя пакета для pip install
-version = "0.1.11"
+version = "0.1.12"
 edition = "2021"
 description = "High-FPS Windows DXGI screen capture and WebRTC H.264 streamer for Python"
 readme = "README.md"
@@ -29,3 +29,5 @@ openh264 = "0.6"
 
 # Полноценный WebRTC стек на Rust
 webrtc = "0.12"
+
+memmap2 = "0.9"
