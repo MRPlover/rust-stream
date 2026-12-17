@@ -4,7 +4,7 @@ use openh264::encoder::{Encoder, EncoderConfig};
 use openh264::formats::YUVBuffer;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
-use xcap::Monitor;
+
 use std::io::ErrorKind::WouldBlock;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
@@ -315,7 +315,7 @@ impl ScreenWebRTCServer {
 
             let config = RTCConfiguration {
                 ice_servers: vec![RTCIceServer {
-                    urls: vec!["stun:https://google.com".to_owned()],
+                    urls: vec!["stun:stun.l.google.com:19302".to_owned(), "stun:stun1.l.google.com:19302".to_owned(), "stun:stun2.l.google.com:19302".to_owned()],
                     ..Default::default()
                 }],
                 ..Default::default()
