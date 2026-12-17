@@ -47,7 +47,16 @@ jobs:
           args: --release --out dist
           manylinux: auto
           before-script-linux: |
-            yum install -y libxcb-devel libXrandr-devel dbus-devel pipewire-devel || apt-get update && apt-get install -y libxcb1-dev libxrandr-dev libdbus-1-dev libpipewire-0.3-dev
+            if command -v yum >/dev/null 2>&1; then
+              yum install -y epel-release || true
+              yum --enablerepo=powertools install -y libxcb-devel libXrandr-devel dbus-devel pipewire-devel clang-devel || \
+              yum --enablerepo=crb install -y libxcb-devel libXrandr-devel dbus-devel pipewire-devel clang-devel || \
+              yum install -y libxcb-devel libXrandr-devel dbus-devel clang-devel
+            else
+              apt-get update && apt-get install -y libxcb1-dev libxrandr-dev libdbus-1-dev libpipewire-0.3-dev libclang-dev
+            fi
+
+
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4

@@ -13,8 +13,7 @@ name = "rust_video_stream" # имя при import rust_screen_stream
 crate-type = ["cdylib"]
 
 [dependencies]
-# abi3-py310 позволяет одному .whl файлу работать на Python 3.10, 3.11, 3.12, 3.13 и 3.14
-pyo3 = { version = "0.23", features = ["extension-module", "abi3-py310"] }
+pyo3 = { version = "0.23", features = ["extension-module", "abi3-py310", "generate-import-lib"] }
 tokio = { version = "1.43", features = ["full"] }
 bytes = "1.9"
 
