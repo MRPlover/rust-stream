@@ -1,0 +1,32 @@
+[package]
+name = "rust-screen-stream" # имя пакета для pip install
+version = "0.1.0"
+edition = "2021"
+description = "High-FPS Windows DXGI screen capture and WebRTC H.264 streamer for Python"
+readme = "README.md"
+license = "MIT"
+keywords = ["webrtc", "screen-capture", "dxgi", "fastapi", "streaming"]
+categories = ["multimedia::video"]
+
+[lib]
+name = "rust_screen_stream" # имя при import rust_screen_stream
+crate-type = ["cdylib"]
+
+[dependencies]
+# abi3-py310 позволяет одному .whl файлу работать на Python 3.10, 3.11, 3.12, 3.13 и 3.14
+pyo3 = { version = "0.23", features = ["extension-module", "abi3-py310"] }
+tokio = { version = "1.43", features = ["full"] }
+bytes = "1.9"
+
+# Захват экрана через DXGI Desktop Duplication (Windows)
+scrap = "0.5"
+
+# Быстрый SIMD-ресайз и конвертация в YUV420p
+fast_image_resize = "5.1"
+yuv = "0.8"
+
+# Кодирование H.264 (собирается из исходников без внешних DLL)
+openh264 = "0.6"
+
+# Полноценный WebRTC стек на Rust
+webrtc = "0.12"

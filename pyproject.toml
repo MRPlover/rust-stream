@@ -1,0 +1,52 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "rust-screen-stream"
+version = "0.1.0"
+description = "High-FPS Windows DXGI screen capture and WebRTC H.264 streamer for Python & FastAPI"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [
+    { name = "Your Name", email = "you@example.com" }
+]
+keywords = [
+    "webrtc",
+    "screen-capture",
+    "dxgi",
+    "fastapi",
+    "streaming",
+    "rust",
+    "h264",
+    "low-latency"
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Win32 (MS Windows)",
+    "Framework :: FastAPI",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: Microsoft :: Windows :: Windows 10",
+    "Operating System :: Microsoft :: Windows :: Windows 11",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Programming Language :: Rust",
+    "Topic :: Multimedia :: Video :: Capture",
+    "Topic :: Internet :: WWW/HTTP",
+]
+
+[project.urls]
+Homepage = "https://github.com/MRPlover/rust-stream"
+Repository = "https://github.com/MRPlover/rust-stream"
+Issues = "https://github.com/MRPlover/rust-stream/issues"
+
+[tool.maturin]
+features = ["pyo3/extension-module"]
+module-name = "rust_screen_stream"
