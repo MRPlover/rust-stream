@@ -405,7 +405,7 @@ impl ScreenWebRTCServer {
 }
 
 #[pymodule]
-fn rust_screen_stream(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
+fn rust_video_stream(_py: Python, m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<ScreenWebRTCServer>()?;
     Ok(())
 }

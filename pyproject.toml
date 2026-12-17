@@ -49,4 +49,4 @@ Issues = "https://github.com/MRPlover/rust-stream/issues"
 
 [tool.maturin]
 features = ["pyo3/extension-module"]
-module-name = "rust_screen_stream"
+module-name = "rust_video_stream"
