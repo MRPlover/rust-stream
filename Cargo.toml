@@ -18,8 +18,8 @@ pyo3 = { version = "0.23", features = ["extension-module", "abi3-py310"] }
 tokio = { version = "1.43", features = ["full"] }
 bytes = "1.9"
 
-# Захват экрана через DXGI Desktop Duplication (Windows)
-scrap = "0.5"
+# Захват экрана через DXGI Desktop Duplication 
+xcap = "0.4"
 
 # Быстрый SIMD-ресайз и конвертация в YUV420p
 fast_image_resize = "5.1"

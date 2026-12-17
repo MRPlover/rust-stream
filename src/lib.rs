@@ -4,7 +4,7 @@ use openh264::encoder::{Encoder, EncoderConfig};
 use openh264::formats::YUVBuffer;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
-use scrap::{Capturer, Display};
+use xcap::Monitor;
 use std::io::ErrorKind::WouldBlock;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
@@ -26,7 +26,7 @@ use webrtc::rtp_transceiver::rtp_codec::{
 };
 use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
 use webrtc::track::track_local::TrackLocal;
-use yuv::{bgra_to_yuv420, YuvConversionMode, YuvPlanarImageMut, YuvRange, YuvStandardMatrix};
+use yuv::{rgba_to_yuv420, YuvConversionMode, YuvPlanarImageMut, YuvRange, YuvStandardMatrix};
 
 
 
@@ -45,10 +45,12 @@ struct StreamConfig {
 
 fn spawn_capture_and_encode_loop(cfg: Arc<StreamConfig>, tx: broadcast::Sender<Bytes>) {
     thread::spawn(move || {
-        let display = Display::primary().expect("Не удалось найти основной монитор");
-        let mut capturer = Capturer::new(display).expect("Ошибка инициализации DXGI Capturer");
-        let src_w = capturer.width();
-        let src_h = capturer.height();
+        let monitors = Monitor::all().expect("Не удалось получить список мониторов");
+        let monitor = monitors
+            .into_iter()
+            .find(|m| m.is_primary().unwrap_or(false))
+            .or_else(|| Monitor::all().ok().and_then(|mut v| v.pop()))
+            .expect("Активный монитор не найден");
 
         let mut resizer = fr::Resizer::new();
         let mut encoder: Option<Encoder> = None;
@@ -61,38 +63,38 @@ fn spawn_capture_and_encode_loop(cfg: Arc<StreamConfig>, tx: broadcast::Sender<B
             let frame_duration = Duration::from_secs_f64(1.0 / target_fps as f64);
             let loop_start = Instant::now();
 
-            static DEBUG_ONCE: AtomicBool = AtomicBool::new(false);
-            let do_dbg = !DEBUG_ONCE.swap(true, Ordering::Relaxed);
-            
+            // Если зрителей нет — не грузим процессор и видеокарту
             if tx.receiver_count() == 0 {
                 thread::sleep(Duration::from_millis(50));
                 continue;
             }
 
-            let frame_data = match capturer.frame() {
-                Ok(buffer) => buffer,
-                Err(ref e) if e.kind() == WouldBlock => {
-                    thread::sleep(Duration::from_millis(1));
-                    continue;
-                }
+            // 1. Кроссплатформенный захват экрана (возвращает RGBA)
+            let captured = match monitor.capture_image() {
+                Ok(img) => img,
                 Err(_) => {
                     thread::sleep(Duration::from_millis(10));
                     continue;
                 }
             };
 
+            let src_w = captured.width();
+            let src_h = captured.height();
+            let rgba_bytes = captured.into_raw();
+
             let max_w = cfg.max_width.load(Ordering::Relaxed).clamp(320, 3840);
-            let (dst_w, dst_h) = if src_w as u32 > max_w {
+            let (dst_w, dst_h) = if src_w > max_w {
                 let ratio = max_w as f32 / src_w as f32;
                 let w = (max_w / 2) * 2;
                 let h = (((src_h as f32 * ratio) as u32) / 2) * 2;
                 (w, h)
             } else {
-                (((src_w as u32) / 2) * 2, ((src_h as u32) / 2) * 2)
+                ((src_w / 2) * 2, (src_h / 2) * 2)
             };
 
             let target_bitrate = cfg.bitrate_bps.load(Ordering::Relaxed);
 
+            // Пересоздаём энкодер при изменении разрешения или качества
             if encoder.is_none() || enc_w != dst_w || enc_h != dst_h || enc_bitrate != target_bitrate {
                 let config = EncoderConfig::new()
                     .set_bitrate_bps(target_bitrate)
@@ -106,47 +108,36 @@ fn spawn_capture_and_encode_loop(cfg: Arc<StreamConfig>, tx: broadcast::Sender<B
                 enc_h = dst_h;
                 enc_bitrate = target_bitrate;
             }
-            // 1. Масштабирование BGRA через SIMD (fast_image_resize 5.5)
-            let stride = frame_data.len() / src_h;
-            let mut tight_bgra = vec![0u8; src_w * src_h * 4];
-            for y in 0..src_h {
-                let src_row = &frame_data[y * stride..y * stride + src_w * 4];
-                let dst_row = &mut tight_bgra[y * src_w * 4..(y + 1) * src_w * 4];
-                dst_row.copy_from_slice(src_row);
-            }
 
+            // 2. SIMD-масштабирование без умножения на альфа-канал
             let src_img = fr::images::Image::from_vec_u8(
-                src_w as u32,
-                src_h as u32,
-                tight_bgra,
+                src_w,
+                src_h,
+                rgba_bytes,
                 fr::PixelType::U8x4,
             )
             .unwrap();
 
             let mut dst_img = fr::images::Image::new(dst_w, dst_h, fr::PixelType::U8x4);
             resizer
-            .resize(
-                &src_img,
-                &mut dst_img,
-                &fr::ResizeOptions::new().use_alpha(false),
-            )
-            .unwrap();
-            let resized_bgra = dst_img.into_vec();
-            if do_dbg {
-                let non_zero = resized_bgra.iter().filter(|&&b| b > 0).count();
-                println!("[DBG 1] resized_bgra non-zero bytes: {} / {}", non_zero, resized_bgra.len());
-            }
+                .resize(
+                    &src_img,
+                    &mut dst_img,
+                    &fr::ResizeOptions::new().use_alpha(false),
+                )
+                .unwrap();
+            let resized_rgba = dst_img.into_vec();
 
-            // 2. Конвертация BGRA -> YUV420p (yuv 0.8.23)
+            // 3. Конвертация RGBA -> YUV420p (SIMD)
             let mut planar_yuv = YuvPlanarImageMut::<u8>::alloc(
                 dst_w,
                 dst_h,
                 yuv::YuvChromaSubsampling::Yuv420,
             );
 
-            bgra_to_yuv420(
+            rgba_to_yuv420(
                 &mut planar_yuv,
-                &resized_bgra,
+                &resized_rgba,
                 dst_w * 4,
                 YuvRange::Full,
                 YuvStandardMatrix::Bt709,
@@ -175,13 +166,10 @@ fn spawn_capture_and_encode_loop(cfg: Arc<StreamConfig>, tx: broadcast::Sender<B
             for row in 0..(h_usize / 2) {
                 yuv_buf.extend_from_slice(&v_plane[row * v_stride..row * v_stride + (w_usize / 2)]);
             }
-            if do_dbg {
-                let y_non_zero = yuv_buf[..w_usize * h_usize].iter().filter(|&&b| b > 16).count();
-                println!("[DBG 2] y_plane pixels > 16: {} / {}", y_non_zero, w_usize * h_usize);
-            }
+
             let yuv_source = YUVBuffer::from_vec(yuv_buf, w_usize, h_usize);
 
-            // 3. Кодирование в H.264
+            // 4. Кодирование в H.264 и рассылка подписчикам
             if let Some(ref mut enc) = encoder {
                 if cfg.force_keyframe.swap(false, Ordering::Relaxed) {
                     enc.force_intra_frame();
@@ -189,17 +177,10 @@ fn spawn_capture_and_encode_loop(cfg: Arc<StreamConfig>, tx: broadcast::Sender<B
                 if let Ok(bitstream) = enc.encode(&yuv_source) {
                     let vec = bitstream.to_vec();
                     if !vec.is_empty() {
-                        static SAVED: AtomicBool = AtomicBool::new(false);
-                        if vec.len() > 10_000 && !SAVED.swap(true, Ordering::Relaxed) {
-                            let _ = std::fs::write("test_frame.h264", &vec);
-                            println!("[RUST] Сохранён test_frame.h264 ({} байт)", vec.len());
-                        }
                         let _ = tx.send(Bytes::from(vec));
                     }
                 }
-
             }
-
 
             let elapsed = loop_start.elapsed();
             if elapsed < frame_duration {
@@ -208,6 +189,7 @@ fn spawn_capture_and_encode_loop(cfg: Arc<StreamConfig>, tx: broadcast::Sender<B
         }
     });
 }
+
 #[pyclass]
 pub struct ScreenWebRTCServer {
     rt: Arc<Runtime>,
