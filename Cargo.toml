@@ -1,5 +1,5 @@
 [package]
-name = "rust-screen-stream" # имя пакета для pip install
+name = "rust-video-stream" # имя пакета для pip install
 version = "0.1.0"
 edition = "2021"
 description = "High-FPS Windows DXGI screen capture and WebRTC H.264 streamer for Python"
@@ -9,7 +9,7 @@ keywords = ["webrtc", "screen-capture", "dxgi", "fastapi", "streaming"]
 categories = ["multimedia::video"]
 
 [lib]
-name = "rust_screen_stream" # имя при import rust_screen_stream
+name = "rust_video_stream" # имя при import rust_screen_stream
 crate-type = ["cdylib"]
 
 [dependencies]

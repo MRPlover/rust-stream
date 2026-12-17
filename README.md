@@ -1,4 +1,4 @@
-# rust-stream
+# rust-video-stream
 
 **High-FPS Windows DXGI screen capture and WebRTC H.264 streamer for Python**, powered by Rust (`PyO3` + `tokio` + `webrtc-rs` + `openh264`).
 
@@ -19,7 +19,7 @@ Designed as a zero-GIL drop-in engine for **FastAPI** / **Starlette** / **aiohtt
 ## Installation
 
 ```bash
-pip install rust-stream
+pip install rust-video-stream
 ```
 
 > **Note:** Pre-built wheels (`abi3`) are compiled for **Windows 10/11 (x64)** and support **Python 3.10 – 3.14+** without requiring a Rust compiler.
@@ -35,7 +35,7 @@ import asyncio
 from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from pydantic import BaseModel
-from rust_stream import ScreenWebRTCServer
+from rust_video_stream import ScreenWebRTCServer
 
 rtc_server: ScreenWebRTCServer | None = None
 
