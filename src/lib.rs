@@ -127,7 +127,8 @@ impl VideoEncoder {
             .max_frame_rate(fps as f32)
             .enable_skip_frame(false)
             .usage_type(UsageType::ScreenContentRealTime)
-            .rate_control_mode(RateControlMode::BitrateMode);
+            .rate_control_mode(RateControlMode::Bitrate);
+
 
         let inner = Encoder::with_api_config(openh264::OpenH264API::from_source(), config)
             .map_err(|e| format!("Encoder init error: {e:?}"))?;
@@ -318,13 +319,13 @@ fn spawn_capture_and_encode_loop(cfg: Arc<StreamConfig>, tx: broadcast::Sender<B
                 height: dst_h,
             };
 
-            if rgba_to_yuv420(
+                        if rgba_to_yuv420(
                 &mut planar_yuv,
                 resized_slice,
                 dst_w * 4,
                 YuvRange::Full,
                 YuvStandardMatrix::Bt709,
-                YuvConversionMode::Fast,
+                YuvConversionMode::Balanced,
             )
             .is_err()
             {
@@ -342,7 +343,12 @@ fn spawn_capture_and_encode_loop(cfg: Arc<StreamConfig>, tx: broadcast::Sender<B
             }
 
             // Возвращаем выделенный вектор обратно для следующего кадра
-            yuv_buf = yuv_source.into_vec();
+            yuv_buf = yuv_source.into();
+
+
+            let yuv_source = YUVBuffer::from_vec(std::mem::take(&mut yuv_buf), w_usize, h_usize);
+
+            
 
             let elapsed = loop_start.elapsed();
             if elapsed < frame_duration {
@@ -636,7 +642,7 @@ impl ScreenWebRTCServer {
             let local_desc = pc
                 .local_description()
                 .await
-                .ok_or_else(|| webrtc::Error::ErrPeerConnClosed)?;
+                .ok_or_else(|| webrtc::Error::new("Local description is missing".to_owned()))?;
             Ok::<String, webrtc::Error>(local_desc.sdp)
         });
 
