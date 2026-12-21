@@ -4,9 +4,9 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
 
-**Cross-platform High-FPS Screen, Window & Unity Camera WebRTC H.264 streamer for Python**, powered by Rust (`PyO3` + `tokio` + `webrtc-rs` + `openh264` + `xcap` + `memmap2`).
+**Ultra-low latency Screen, Window & Unity Camera WebRTC streamer (H.264 + Opus + DataChannel) for Python**, powered by Rust (`PyO3` + `tokio` + `webrtc-rs` + `openh264` + `xcap` + `memmap2`).
 
-Designed as a zero-GIL drop-in engine for **FastAPI** / **Starlette** / **aiohttp** applications that need ultra-low latency streaming (60–144 FPS) from a monitor, a specific application window, or directly from a **Unity Camera** via Shared Memory without blocking Python's `asyncio` event loop.
+Designed as a zero-GIL drop-in engine for **FastAPI** / **Starlette** / **aiohttp** applications that need real-time streaming (60–144 FPS) with stereo audio and remote input control without blocking Python's `asyncio` event loop.
 
 ---
 
@@ -15,9 +15,11 @@ Designed as a zero-GIL drop-in engine for **FastAPI** / **Starlette** / **aiohtt
 - **3 Capture Modes:**
   1. **Primary Monitor** (`xcap`) — full-screen capture across Windows, macOS, and Linux.
   2. **Specific Window** (`window_title`) — capture only a matching application window (even if overlapped by other windows).
-  3. **Direct Unity Camera via Shared Memory** (`use_shared_memory=True`) — zero-network-latency (< 1 ms) RGBA frame ingestion from a Unity `RenderTexture` via memory-mapped file (`unity_webrtc_shm.bin`), streaming cleanly without game UI.
-- **SIMD Image Scaling & Color Conversion** (`fast_image_resize` + `yuv`) — fast RGBA resizing and YUV420p conversion completely outside the Python GIL.
-- **Single-Encode Multi-Viewer Broadcast** (`openh264`) — encodes each frame to H.264 once and broadcasts it to all connected WebRTC peers via `tokio::sync::broadcast`.
+  3. **Direct Unity Camera via Shared Memory** (`use_shared_memory=True`) — zero-network-latency (< 1 ms) RGBA frame ingestion from a Unity `RenderTexture` via cached memory-mapped file (`unity_webrtc_shm.bin`), streaming cleanly without game UI.
+- **Zero-Allocation Hot Loop** — reuses frame buffers, YUV planes, and memory-mapped file handles across frames to eliminate allocator jitter at 60–144 FPS.
+- **Stereo Opus Audio Streaming** (`push_audio_opus`) — injects real-time 48 kHz Opus audio packets alongside the H.264 video track.
+- **Bidirectional Control DataChannel** (`poll_control_messages`) — receives mouse, keyboard, or custom JSON commands from WebRTC clients into a lock-free queue (`crossbeam_queue`) for instant execution in Python or Unity.
+- **Single-Encode Multi-Viewer Broadcast** (`openh264`) — encodes each frame once in `ScreenContentRealTime` mode and broadcasts to all connected peers with a minimal 2-frame buffer to prevent latency buildup.
 - **Zero-Idle CPU Usage** — automatically pauses capture and encoding when no viewers are connected.
 
 ---
@@ -45,10 +47,20 @@ from pydantic import BaseModel
 from rust_video_stream import ScreenWebRTCServer
 
 rtc_server: Optional[ScreenWebRTCServer] = None
+control_task: Optional[asyncio.Task] = None
+
+async def process_remote_controls():
+    """Polls incoming DataChannel commands (mouse/keyboard/JSON) at ~120 Hz."""
+    while rtc_server is not None:
+        messages = rtc_server.poll_control_messages()
+        for msg in messages:
+            # Handle input command (e.g., forward to Unity or OS input controller)
+            print(f"[Control Input] {msg}")
+        await asyncio.sleep(0.008)
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global rtc_server
+    global rtc_server, control_task
     # Mode 1: Full screen -> window_title=None, use_shared_memory=False
     # Mode 2: Specific window -> window_title="Unity", use_shared_memory=False
     # Mode 3: Unity Camera Shared Memory -> use_shared_memory=True
@@ -59,9 +71,13 @@ async def lifespan(app: FastAPI):
         window_title=None,
         use_shared_memory=False,
     )
+    control_task = asyncio.create_task(process_remote_controls())
     yield
+    if control_task:
+        control_task.cancel()
     if rtc_server is not None:
         rtc_server.shutdown()
+        rtc_server = None
 
 app = FastAPI(lifespan=lifespan)
 
@@ -89,10 +105,10 @@ async def stream_offer(offer: WebRTCOffer):
     return {"sdp": answer_sdp, "type": "answer"}
 ```
 
-### 2. Frontend (`index.html`)
+### 2. Frontend (`index.html`) — Video, Audio & Remote Control
 
 ```html
-<video id="stream" autoplay playsinline muted style="width: 100%; background: #000;"></video>
+<video id="stream" autoplay playsinline controls style="width: 100%; background: #000;"></video>
 
 <script>
 async function startStream() {
@@ -101,15 +117,35 @@ async function startStream() {
         iceServers: [{ urls: "stun:https://google.com" }]
     });
 
+    // Create DataChannel for low-latency input control (mouse/keyboard)
+    const controlChannel = pc.createDataChannel("control", { ordered: false, maxRetransmits: 0 });
+    controlChannel.onopen = () => {
+        video.addEventListener("mousedown", (e) => {
+            const rect = video.getBoundingClientRect();
+            const payload = JSON.stringify({
+                type: "mousedown",
+                x: (e.clientX - rect.left) / rect.width,
+                y: (e.clientY - rect.top) / rect.height,
+                button: e.button
+            });
+            if (controlChannel.readyState === "open") {
+                controlChannel.send(payload);
+            }
+        });
+    };
+
+    // Receive both H.264 video and Opus audio tracks
+    const remoteStream = new MediaStream();
+    video.srcObject = remoteStream;
+
     pc.ontrack = (event) => {
-        const stream = (event.streams && event.streams[0])
-            ? event.streams[0]
-            : new MediaStream([event.track]);
-        video.srcObject = stream;
+        remoteStream.addTrack(event.track);
         video.play().catch(() => {});
     };
 
     pc.addTransceiver("video", { direction: "recvonly" });
+    pc.addTransceiver("audio", { direction: "recvonly" });
+
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
 
@@ -138,7 +174,7 @@ startStream();
 
 ## Unity Shared Memory Protocol (`use_shared_memory=True`)
 
-When `use_shared_memory=True` is enabled, the server reads raw `RGBA32` frames from `<OS Temp Dir>/unity_webrtc_shm.bin` using the following binary layout (Little-Endian):
+When `use_shared_memory=True` is enabled, the server caches a memory-mapped view of `<OS Temp Dir>/unity_webrtc_shm.bin` and reads raw `RGBA32` frames using the following binary layout (Little-Endian):
 
 | Offset | Size | Type | Description |
 | :--- | :--- | :--- | :--- |
@@ -160,7 +196,13 @@ Creates the background capture & H.264 encoding engine.
 - **`use_shared_memory`** (`bool`): Read raw `RGBA32` frames from `unity_webrtc_shm.bin` instead of capturing OS screen/windows.
 
 ### `create_answer(sdp, sdp_type, fps=60, max_width=1920, quality=80, window_title=None, use_shared_memory=None) -> str`
-Processes a client WebRTC SDP offer, updates stream parameters on the fly, and returns the SDP answer string. *(Blocking call — wrap in `asyncio.to_thread` inside async routes).*
+Processes a client WebRTC SDP offer, updates stream parameters on the fly, sets up Video (H.264), Audio (Opus), and DataChannel handlers, and returns the SDP answer string. *(Blocking call — wrap in `asyncio.to_thread` inside async routes).*
+
+### `push_audio_opus(opus_packet: bytes) -> None`
+Broadcasts an encoded 20 ms Opus audio frame (48 kHz, stereo) to all connected WebRTC peers. Zero-overhead no-op when no viewers are connected.
+
+### `poll_control_messages() -> list[str]`
+Drains and returns all incoming UTF-8 messages received via client WebRTC DataChannels without blocking.
 
 ### `shutdown() -> None`
 Stops the background capture loop and releases system resources.

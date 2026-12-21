@@ -1,6 +1,6 @@
 [package]
-name = "rust-video-stream" # имя пакета для pip install
-version = "0.1.13"
+name = "rust-video-stream"
+version = "0.1.14"
 edition = "2021"
 description = "High-FPS Windows DXGI screen capture and WebRTC H.264 streamer for Python"
 readme = "README.md"
@@ -9,7 +9,7 @@ keywords = ["webrtc", "screen-capture", "dxgi", "fastapi", "streaming"]
 categories = ["multimedia::video"]
 
 [lib]
-name = "rust_video_stream" # имя при import rust_screen_stream
+name = "rust_video_stream"
 crate-type = ["cdylib"]
 
 [dependencies]
@@ -17,7 +17,10 @@ pyo3 = { version = "0.23", features = ["extension-module", "abi3-py310", "genera
 tokio = { version = "1.43", features = ["full"] }
 bytes = "1.9"
 
-# Захват экрана через DXGI Desktop Duplication 
+# Потокобезопасная неблокирующая очередь для DataChannel
+crossbeam-queue = "0.3"
+
+# Захват экрана через DXGI Desktop Duplication
 xcap = "0.4"
 
 # Быстрый SIMD-ресайз и конвертация в YUV420p
@@ -31,3 +34,10 @@ openh264 = "0.6"
 webrtc = "0.12"
 
 memmap2 = "0.9"
+
+# Максимальная скорость работы SIMD, ресайза и энкодера в релизной сборке
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = true
