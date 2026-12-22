@@ -3,7 +3,7 @@ use crossbeam_queue::SegQueue;
 use fast_image_resize as fr;
 use memmap2::{Mmap, MmapOptions};
 use openh264::encoder::{Encoder, EncoderConfig, RateControlMode, UsageType};
-use openh264::formats::YUVBuffer;
+use openh264::formats::YUVSlices;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 
@@ -141,7 +141,7 @@ impl VideoEncoder {
         })
     }
 
-    fn encode(&mut self, yuv: &YUVBuffer, force_idr: bool) -> Option<Bytes> {
+    fn encode(&mut self, yuv: &YUVSlices<'_>, force_idr: bool) -> Option<Bytes> {
         if force_idr {
             self.inner.force_intra_frame();
         }
@@ -304,7 +304,6 @@ fn spawn_capture_and_encode_loop(cfg: Arc<StreamConfig>, tx: broadcast::Sender<B
             let h_usize = dst_h as usize;
             let y_len = w_usize * h_usize;
             let uv_len = y_len / 4;
-
             let (y_slice, uv_slice) = yuv_buf.split_at_mut(y_len);
             let (u_slice, v_slice) = uv_slice.split_at_mut(uv_len);
 
@@ -319,7 +318,7 @@ fn spawn_capture_and_encode_loop(cfg: Arc<StreamConfig>, tx: broadcast::Sender<B
                 height: dst_h,
             };
 
-                        if rgba_to_yuv420(
+            if rgba_to_yuv420(
                 &mut planar_yuv,
                 resized_slice,
                 dst_w * 4,
@@ -332,7 +331,11 @@ fn spawn_capture_and_encode_loop(cfg: Arc<StreamConfig>, tx: broadcast::Sender<B
                 continue;
             }
 
-            let yuv_source = YUVBuffer::from_vec(std::mem::take(&mut yuv_buf), w_usize, h_usize);
+            let yuv_source = YUVSlices::new(
+                (y_slice, u_slice, v_slice),
+                (w_usize, h_usize),
+                (w_usize, w_usize / 2, w_usize / 2),
+            );
 
             // 4. Кодирование H.264 и отправка
             if let Some(ref mut enc) = encoder {
@@ -342,19 +345,12 @@ fn spawn_capture_and_encode_loop(cfg: Arc<StreamConfig>, tx: broadcast::Sender<B
                 }
             }
 
-            // Возвращаем выделенный вектор обратно для следующего кадра
-            yuv_buf = yuv_source.into();
-
-
-            let yuv_source = YUVBuffer::from_vec(std::mem::take(&mut yuv_buf), w_usize, h_usize);
-
-            
-
             let elapsed = loop_start.elapsed();
             if elapsed < frame_duration {
                 thread::sleep(frame_duration - elapsed);
             }
         }
+
     });
 }
 
