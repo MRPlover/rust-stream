@@ -212,7 +212,7 @@ impl VideoEncoder {
         let config = EncoderConfig::new()
             .set_bitrate_bps(bitrate)
             .max_frame_rate(fps as f32)
-            .enable_skip_frame(false)
+            .enable_skip_frame(true)
             .usage_type(UsageType::ScreenContentRealTime)
             .rate_control_mode(RateControlMode::Bitrate);
 
@@ -361,7 +361,7 @@ fn spawn_capture_and_encode_loop(cfg: Arc<StreamConfig>, tx: broadcast::Sender<B
                         &src_img,
                         &mut dst_img,
                         &fr::ResizeOptions::new()
-                            .resize_alg(fr::ResizeAlg::Nearest)
+                            .resize_alg(fr::ResizeAlg::Bilinear)
                             .use_alpha(false),
                     )
                     .is_err()
