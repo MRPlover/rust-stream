@@ -534,10 +534,9 @@ impl ScreenWebRTCServer {
             }
         }
 
-        if let Some(id) = window_id {
-            if let Ok(mut guard) = self.cfg.window_id.write() {
-                *guard = if id == 0 { None } else { Some(id) };
-            }
+        // Всегда обновляем window_id: Some(id) — выбрать окно, None — сбросить на весь экран
+        if let Ok(mut guard) = self.cfg.window_id.write() {
+            *guard = window_id.filter(|&id| id != 0);
         }
 
         self.cfg.fps.store(fps.clamp(1, 144), Ordering::Relaxed);
