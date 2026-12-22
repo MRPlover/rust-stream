@@ -446,6 +446,21 @@ pub struct ScreenWebRTCServer {
 
 #[pymethods]
 impl ScreenWebRTCServer {
+    pub fn list_windows(&self) -> Vec<(u64, String)> {
+        Window::all()
+            .map(|wins| {
+                wins.into_iter()
+                    .filter(|w| !w.is_minimized().unwrap_or(true))
+                    .filter_map(|w| {
+                        let title = w.title().ok()?;
+                        if title.trim().is_empty() { return None; }
+                        let id = w.id().ok()? as u64;
+                        Some((id, title))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
     #[new]
     #[pyo3(signature = (fps=60, max_width=1920, quality=80, window_title=None, use_shared_memory=false))]
     pub fn new(
