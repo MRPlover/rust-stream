@@ -42,7 +42,8 @@ struct StreamConfig {
     bitrate_bps: AtomicU32,
     running: AtomicBool,
     force_keyframe: AtomicBool,
-    window_title: RwLock<Option<String>>,
+    window_title: RwLock<Option<String>>,   // оставляем для обратной совместимости
+    window_id: RwLock<Option<u64>>,         // NEW
     use_shared_memory: AtomicBool,
 }
 
@@ -68,6 +69,7 @@ impl ShmReader {
             last_frame_id: 0,
             scratch_buf: Vec::new(),
             last_reopen: Instant::now() - Duration::from_secs(10),
+            window_id: RwLock::new(None),
         }
     }
 
@@ -145,7 +147,6 @@ impl ShmReader {
 
 /// Кэш выбранного окна, чтобы не вызывать Window::all() каждый кадр
 struct WindowCache {
-    title: Option<String>,
     window_id: Option<u64>,
     last_refresh: Instant,
 }
@@ -153,57 +154,49 @@ struct WindowCache {
 impl WindowCache {
     fn new() -> Self {
         Self {
-            title: None,
             window_id: None,
             last_refresh: Instant::now() - Duration::from_secs(10),
         }
     }
 
-    /// Возвращает захваченное изображение окна по кэшированному id,
-    /// обновляя кэш не чаще раза в секунду или при смене title-фильтра.
-    fn capture(&mut self, title: Option<&String>) -> Option<xcap::image::RgbaImage> {
-        let need_refresh = self.last_refresh.elapsed() > Duration::from_secs(1)
-            || self.title.as_deref() != title.map(|s| s.as_str())
-            || self.window_id.is_none();
+    /// Захватывает окно по заданному id. Если id == None — сбрасывает кэш.
+    /// Раз в секунду перепроверяет, что окно ещё существует.
+    fn capture(&mut self, id: Option<u64>) -> Option<xcap::image::RgbaImage> {
+        if id.is_none() {
+            self.window_id = None;
+            return None;
+        }
+        let want = id.unwrap();
 
-        if need_refresh {
+        // если id сменился — сбросим кэш, чтобы не искать старое
+        if self.window_id != Some(want) {
+            self.window_id = Some(want);
+            self.last_refresh = Instant::now() - Duration::from_secs(10);
+        }
+
+        // раз в секунду проверяем, что окно ещё есть
+        let need_check = self.last_refresh.elapsed() > Duration::from_secs(1);
+        if need_check {
             self.last_refresh = Instant::now();
-            self.title = title.cloned();
-            self.window_id = None;
-
-            if let Some(t) = title {
-                let needle = t.to_lowercase();
-                if let Ok(wins) = Window::all() {
-                    for w in wins {
-                        if w.is_minimized().unwrap_or(true) {
-                            continue;
-                        }
-                        if w.title()
-                            .map(|wt| wt.to_lowercase().contains(&needle))
-                            .unwrap_or(false)
-                        {
-                            if let Ok(id) = w.id() {
-                                self.window_id = Some(id as u64);
-                                break;
-                            }
-                        }
-                    }
-                }
+            let exists = Window::all()
+                .ok()
+                .map(|wins| wins.into_iter().any(|w| w.id().ok().map(|i| i as u64) == Some(want)))
+                .unwrap_or(false);
+            if !exists {
+                self.window_id = None;
+                return None;
             }
         }
 
-        if let Some(id) = self.window_id {
-            if let Ok(wins) = Window::all() {
-                for w in wins {
-                    if let Ok(wid) = w.id() {
-                        if wid as u64 == id {
-                            return w.capture_image().ok();
-                        }
-                    }
+        // захват по id
+        if let Ok(wins) = Window::all() {
+            for w in wins {
+                if w.id().ok().map(|i| i as u64) == Some(want) {
+                    return w.capture_image().ok();
                 }
             }
-            self.window_id = None;
         }
+        self.window_id = None;
         None
     }
 }
@@ -284,10 +277,9 @@ fn spawn_capture_and_encode_loop(cfg: Arc<StreamConfig>, tx: broadcast::Sender<B
                     }
                 }
             } else {
-                let title_filter = cfg.window_title.read().ok().and_then(|g| g.clone());
-                let captured = if title_filter.is_some() {
-                    // FIX (B): окно ищем через кэш, а не Window::all() каждый кадр
-                    window_cache.capture(title_filter.as_ref())
+                let want_id = cfg.window_id.read().ok().and_then(|g| *g);
+                let captured = if want_id.is_some() {
+                    window_cache.capture(want_id)
                 } else {
                     if fallback_monitor.is_none() {
                         fallback_monitor = Monitor::all()
@@ -453,7 +445,9 @@ impl ScreenWebRTCServer {
                     .filter(|w| !w.is_minimized().unwrap_or(true))
                     .filter_map(|w| {
                         let title = w.title().ok()?;
-                        if title.trim().is_empty() { return None; }
+                        if title.trim().is_empty() {
+                            return None;
+                        }
                         let id = w.id().ok()? as u64;
                         Some((id, title))
                     })
@@ -461,6 +455,8 @@ impl ScreenWebRTCServer {
             })
             .unwrap_or_default()
     }
+
+    
     #[new]
     #[pyo3(signature = (fps=60, max_width=1920, quality=80, window_title=None, use_shared_memory=false))]
     pub fn new(
@@ -513,7 +509,7 @@ impl ScreenWebRTCServer {
         messages
     }
 
-    #[pyo3(signature = (sdp, sdp_type, fps=60, max_width=1920, quality=80, window_title=None, use_shared_memory=None))]
+    #[pyo3(signature = (sdp, sdp_type, fps=60, max_width=1920, quality=80, window_title=None, window_id=None, use_shared_memory=None))]
     pub fn create_answer(
         &self,
         sdp: String,
@@ -522,6 +518,7 @@ impl ScreenWebRTCServer {
         max_width: u32,
         quality: u32,
         window_title: Option<String>,
+        window_id: Option<u64>,
         use_shared_memory: Option<bool>,
     ) -> PyResult<String> {
         if sdp_type != "offer" {
@@ -535,6 +532,12 @@ impl ScreenWebRTCServer {
             let clean = title.trim().to_string();
             if let Ok(mut guard) = self.cfg.window_title.write() {
                 *guard = if clean.is_empty() { None } else { Some(clean) };
+            }
+        }
+
+        if let Some(id) = window_id {
+            if let Ok(mut guard) = self.cfg.window_id.write() {
+                *guard = if id == 0 { None } else { Some(id) };
             }
         }
 

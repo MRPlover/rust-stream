@@ -17,7 +17,7 @@
 
 - **3 режима захвата:**
   1. **Основной монитор** (`xcap`) — полноэкранный захват в Windows, macOS и Linux.
-  2. **Конкретное окно** (`window_title`) — захват только выбранного окна приложения (даже если оно перекрыто другими окнами).
+  2. **Конкретное окно** (`window_id`) — захват выбранного окна приложения из списка доступных окон (`GET /windows`), даже если оно перекрыто другими окнами. Выбор идёт по стабильному `id`, а не по заголовку, поэтому одинаковые или меняющиеся заголовки не ломают выбор.
   3. **Прямой захват камеры Unity через разделяемую память** (`use_shared_memory=True`) — передача сырых RGBA-кадров из Unity `RenderTexture` с нулевой сетевой задержкой (< 1 мс) через кэшированный файл в памяти (`unity_webrtc_shm.bin`), без интерфейса игры.
 - **Горячий цикл без аллокаций (Zero-Allocation)** — переиспользует буферы кадров, YUV-плоскости и дескрипторы отображаемых в память файлов между кадрами, устраняя микрофризы сборщика/аллокатора на 60–144 FPS.
 - **Стриминг стереозвука Opus** (`push_audio_opus`) — передача аудиопакетов Opus (48 кГц) в реальном времени параллельно с видеопотоком H.264.
@@ -90,6 +90,20 @@ class WebRTCOffer(BaseModel):
     fps: int = 60
     max_width: int = 1920
     quality: int = 85
+    window_title: Optional[str] = None   # оставлено для совместимости
+    window_id: Optional[int] = None      # выбор окна по id
+    use_shared_memory: Optional[bool] = None
+
+@app.get("/api/stream/windows")
+async def list_windows():
+    """Список видимых окон: [{"id": int, "title": str}, ...]."""
+    wins = await asyncio.to_thread(rtc_server.list_windows)
+    return [{"id": wid, "title": title} for wid, title in wins]class WebRTCOffer(BaseModel):
+    sdp: str
+    type: str
+    fps: int = 60
+    max_width: int = 1920
+    quality: int = 85
     window_title: Optional[str] = None
     use_shared_memory: Optional[bool] = None
 
@@ -103,6 +117,7 @@ async def stream_offer(offer: WebRTCOffer):
         offer.max_width,
         offer.quality,
         offer.window_title,
+        offer.window_id,
         offer.use_shared_memory,
     )
     return {"sdp": answer_sdp, "type": "answer"}
@@ -111,16 +126,40 @@ async def stream_offer(offer: WebRTCOffer):
 ### 2. Фронтенд (`index.html`) — Видео, звук и удаленное управление
 
 ```html
-<video id="stream" autoplay playsinline controls style="width: 100%; background: #000;"></video>
+<select id="screen_window" style="width: 220px;">
+    <option value="">Full screen</option>
+</select>
+<button type="button" onclick="refreshWindows()">⟳</button>
+<video id="stream" autoplay muted playsinline controls style="width: 100%; background: #000;"></video>
 
 <script>
+async function refreshWindows() {
+    const sel = document.getElementById("screen_window");
+    const prev = sel.value;
+    try {
+        const res = await fetch("/api/stream/windows");
+        if (!res.ok) throw new Error(`windows: ${res.status}`);
+        const wins = await res.json();
+        sel.innerHTML = '<option value="">Full screen</option>';
+        for (const w of wins) {
+            const opt = document.createElement("option");
+            opt.value = String(w.id);
+            opt.textContent = w.title;
+            sel.appendChild(opt);
+        }
+        const still = [...sel.options].find(o => o.value === prev);
+        sel.value = still ? prev : "";
+    } catch (e) {
+        console.error("refreshWindows:", e);
+    }
+}
+
 async function startStream() {
     const video = document.getElementById("stream");
     const pc = new RTCPeerConnection({
-        iceServers: [{ urls: "stun:https://google.com" }]
+        iceServers: [{ urls: "stun:stun.l.google.com:19302" }]
     });
 
-    // Создание DataChannel для передачи управления (мышь/клавиатура) с минимальной задержкой
     const controlChannel = pc.createDataChannel("control", { ordered: false, maxRetransmits: 0 });
     controlChannel.onopen = () => {
         video.addEventListener("mousedown", (e) => {
@@ -137,12 +176,11 @@ async function startStream() {
         });
     };
 
-    // Прием видеодорожки H.264 и аудиодорожки Opus
     const remoteStream = new MediaStream();
     video.srcObject = remoteStream;
-
     pc.ontrack = (event) => {
         remoteStream.addTrack(event.track);
+        video.muted = true;
         video.play().catch(() => {});
     };
 
@@ -151,6 +189,9 @@ async function startStream() {
 
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
+
+    const windowVal = (document.getElementById("screen_window")?.value || "").trim();
+    const windowId = windowVal ? parseInt(windowVal, 10) : null;
 
     const res = await fetch("/api/stream/offer", {
         method: "POST",
@@ -161,15 +202,20 @@ async function startStream() {
             fps: 60,
             max_width: 1920,
             quality: 85,
-            use_shared_memory: true
+            window_id: Number.isFinite(windowId) ? windowId : null,
+            use_shared_memory: false
         })
     });
 
+    if (!res.ok) {
+        throw new Error(`offer failed: ${res.status} ${await res.text()}`);
+    }
     const answer = await res.json();
     await pc.setRemoteDescription(new RTCSessionDescription(answer));
 }
 
-startStream();
+refreshWindows();
+startStream().catch((e) => console.error("stream error:", e));
 </script>
 ```
 
@@ -186,6 +232,8 @@ startStream();
 | `12` | 4 байта | `uint32` | `height` — высота кадра в пикселях |
 | `16` | `width * height * 4` | `uint8[]` | Сырой буфер пикселей `RGBA32` |
 
+Сервер раз в секунду переоткрывает файл и пересоздаёт отображение, если размер/inode изменились, поэтому пересозданный shm-файл (например, после смены разрешения) подхватывается автоматически.
+
 ---
 
 ## Справочник API
@@ -198,7 +246,7 @@ startStream();
 - **`window_title`** (`Optional[str]`): Регистронезависимая подстрока заголовка окна для захвата при `use_shared_memory=False`.
 - **`use_shared_memory`** (`bool`): Читать сырые кадры `RGBA32` из `unity_webrtc_shm.bin` вместо захвата экрана или окон ОС.
 
-### `create_answer(sdp, sdp_type, fps=60, max_width=1920, quality=80, window_title=None, use_shared_memory=None) -> str`
+### `create_answer(sdp, sdp_type, fps=60, max_width=1920, quality=80, window_title=None, window_id=None, use_shared_memory=None) -> str`
 Обрабатывает клиентский WebRTC SDP offer, на лету обновляет параметры потока, настраивает обработчики видео (H.264), аудио (Opus) и DataChannel, после чего возвращает строку SDP answer. *(Блокирующий вызов — внутри асинхронных маршрутов оборачивайте в `asyncio.to_thread`).*
 
 ### `push_audio_opus(opus_packet: bytes) -> None`
@@ -209,6 +257,9 @@ startStream();
 
 ### `shutdown() -> None`
 Останавливает фоновый цикл захвата и освобождает системные ресурсы.
+
+### `list_windows() -> list[tuple[int, str]]`
+Возвращает видимые несвёрнутые окна в виде пар `(id, title)`. Используйте `id` в `create_answer(..., window_id=...)`.
 
 ---
 

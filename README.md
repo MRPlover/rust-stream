@@ -18,7 +18,7 @@ Designed as a zero-GIL drop-in engine for **FastAPI** / **Starlette** / **aiohtt
 
 - **3 Capture Modes:**
   1. **Primary Monitor** (`xcap`) — full-screen capture across Windows, macOS, and Linux.
-  2. **Specific Window** (`window_title`) — capture only a matching application window (even if overlapped by other windows).
+  2. **Specific Window** (`window_id`) — capture a chosen application window from the list of available windows (`GET /windows`), even if it is overlapped by other windows. Selection is by stable `id`, not by title, so identical or changing titles do not break the choice.
   3. **Direct Unity Camera via Shared Memory** (`use_shared_memory=True`) — zero-network-latency (< 1 ms) RGBA frame ingestion from a Unity `RenderTexture` via cached memory-mapped file (`unity_webrtc_shm.bin`), streaming cleanly without game UI.
 - **Zero-Allocation Hot Loop** — reuses frame buffers, YUV planes, and memory-mapped file handles across frames to eliminate allocator jitter at 60–144 FPS.
 - **Stereo Opus Audio Streaming** (`push_audio_opus`) — injects real-time 48 kHz Opus audio packets alongside the H.264 video track.
@@ -91,8 +91,15 @@ class WebRTCOffer(BaseModel):
     fps: int = 60
     max_width: int = 1920
     quality: int = 85
-    window_title: Optional[str] = None
+    window_title: Optional[str] = None   # kept for backward compatibility
+    window_id: Optional[int] = None      # window selection by id
     use_shared_memory: Optional[bool] = None
+
+@app.get("/api/stream/windows")
+async def list_windows():
+    """List of visible windows: [{"id": int, "title": str}, ...]."""
+    wins = await asyncio.to_thread(rtc_server.list_windows)
+    return [{"id": wid, "title": title} for wid, title in wins]
 
 @app.post("/api/stream/offer")
 async def stream_offer(offer: WebRTCOffer):
@@ -104,6 +111,7 @@ async def stream_offer(offer: WebRTCOffer):
         offer.max_width,
         offer.quality,
         offer.window_title,
+        offer.window_id,
         offer.use_shared_memory,
     )
     return {"sdp": answer_sdp, "type": "answer"}
@@ -112,16 +120,40 @@ async def stream_offer(offer: WebRTCOffer):
 ### 2. Frontend (`index.html`) — Video, Audio & Remote Control
 
 ```html
-<video id="stream" autoplay playsinline controls style="width: 100%; background: #000;"></video>
+<select id="screen_window" style="width: 220px;">
+    <option value="">Full screen</option>
+</select>
+<button type="button" onclick="refreshWindows()">⟳</button>
+<video id="stream" autoplay muted playsinline controls style="width: 100%; background: #000;"></video>
 
 <script>
+async function refreshWindows() {
+    const sel = document.getElementById("screen_window");
+    const prev = sel.value;
+    try {
+        const res = await fetch("/api/stream/windows");
+        if (!res.ok) throw new Error(`windows: ${res.status}`);
+        const wins = await res.json();
+        sel.innerHTML = '<option value="">Full screen</option>';
+        for (const w of wins) {
+            const opt = document.createElement("option");
+            opt.value = String(w.id);
+            opt.textContent = w.title;
+            sel.appendChild(opt);
+        }
+        const still = [...sel.options].find(o => o.value === prev);
+        sel.value = still ? prev : "";
+    } catch (e) {
+        console.error("refreshWindows:", e);
+    }
+}
+
 async function startStream() {
     const video = document.getElementById("stream");
     const pc = new RTCPeerConnection({
-        iceServers: [{ urls: "stun:https://google.com" }]
+        iceServers: [{ urls: "stun:stun.l.google.com:19302" }]
     });
 
-    // Create DataChannel for low-latency input control (mouse/keyboard)
     const controlChannel = pc.createDataChannel("control", { ordered: false, maxRetransmits: 0 });
     controlChannel.onopen = () => {
         video.addEventListener("mousedown", (e) => {
@@ -138,12 +170,11 @@ async function startStream() {
         });
     };
 
-    // Receive both H.264 video and Opus audio tracks
     const remoteStream = new MediaStream();
     video.srcObject = remoteStream;
-
     pc.ontrack = (event) => {
         remoteStream.addTrack(event.track);
+        video.muted = true;
         video.play().catch(() => {});
     };
 
@@ -152,6 +183,9 @@ async function startStream() {
 
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
+
+    const windowVal = (document.getElementById("screen_window")?.value || "").trim();
+    const windowId = windowVal ? parseInt(windowVal, 10) : null;
 
     const res = await fetch("/api/stream/offer", {
         method: "POST",
@@ -162,15 +196,20 @@ async function startStream() {
             fps: 60,
             max_width: 1920,
             quality: 85,
-            use_shared_memory: true
+            window_id: Number.isFinite(windowId) ? windowId : null,
+            use_shared_memory: false
         })
     });
 
+    if (!res.ok) {
+        throw new Error(`offer failed: ${res.status} ${await res.text()}`);
+    }
     const answer = await res.json();
     await pc.setRemoteDescription(new RTCSessionDescription(answer));
 }
 
-startStream();
+refreshWindows();
+startStream().catch((e) => console.error("stream error:", e));
 </script>
 ```
 
@@ -187,6 +226,8 @@ When `use_shared_memory=True` is enabled, the server caches a memory-mapped view
 | `12` | 4 bytes | `uint32` | `height` — frame height in pixels |
 | `16` | `width * height * 4` | `uint8[]` | Raw `RGBA32` pixel buffer |
 
+The server re-opens the file once per second and remaps it if the size/inode changed, so a recreated shm file (e.g. after a resolution change) is picked up automatically.
+
 ---
 
 ## API Reference
@@ -199,7 +240,7 @@ Creates the background capture & H.264 encoding engine.
 - **`window_title`** (`Optional[str]`): Case-insensitive substring of the window title to capture when `use_shared_memory=False`.
 - **`use_shared_memory`** (`bool`): Read raw `RGBA32` frames from `unity_webrtc_shm.bin` instead of capturing OS screen/windows.
 
-### `create_answer(sdp, sdp_type, fps=60, max_width=1920, quality=80, window_title=None, use_shared_memory=None) -> str`
+### `create_answer(sdp, sdp_type, fps=60, max_width=1920, quality=80, window_title=None, window_id=None, use_shared_memory=None) -> str`
 Processes a client WebRTC SDP offer, updates stream parameters on the fly, sets up Video (H.264), Audio (Opus), and DataChannel handlers, and returns the SDP answer string. *(Blocking call — wrap in `asyncio.to_thread` inside async routes).*
 
 ### `push_audio_opus(opus_packet: bytes) -> None`
@@ -210,6 +251,9 @@ Drains and returns all incoming UTF-8 messages received via client WebRTC DataCh
 
 ### `shutdown() -> None`
 Stops the background capture loop and releases system resources.
+
+### `list_windows() -> list[tuple[int, str]]`
+Returns visible non-minimized windows as `(id, title)` pairs. Use the `id` in `create_answer(..., window_id=...)`.
 
 ---
 
