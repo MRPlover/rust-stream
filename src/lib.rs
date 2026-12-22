@@ -631,14 +631,35 @@ impl ScreenWebRTCServer {
                 })
             }));
 
+            pc.on_peer_connection_state_change(Box::new(move |s: RTCPeerConnectionState| {
+                match s {
+                    RTCPeerConnectionState::Connected => {
+                        let cfg_delayed = cfg_state.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            cfg_delayed.force_keyframe.store(true, Ordering::Relaxed);
+                        });
+                    }
+                    RTCPeerConnectionState::Failed
+                    | RTCPeerConnectionState::Disconnected
+                    | RTCPeerConnectionState::Closed => {
+                        session_alive_state.store(false, Ordering::Relaxed);
+                    }
+                    _ => {}
+                }
+                Box::pin(async {})
+            }));
+
+
             let offer = RTCSessionDescription::offer(sdp)?;
             pc.set_remote_description(offer).await?;
             cfg_clone.force_keyframe.store(true, Ordering::Relaxed);
 
-            // FIX (A): единый флаг отмены для всех фоновых задач сессии.
-            // Раньше audio-таска и read-таски жили вечно после Disconnected.
+            // FIX (A): единый флаг отмены для всех фоновых задач сессии
             let session_alive = Arc::new(AtomicBool::new(true));
             let session_alive_state = session_alive.clone();
+
+            // отдельные клоны cfg для state-change и для video-таски
             let cfg_state = cfg_clone.clone();
             let cfg_video = cfg_clone.clone();
 
@@ -661,8 +682,27 @@ impl ScreenWebRTCServer {
                 Box::pin(async {})
             }));
 
+            // read-таски на sender'ы под общим флагом отмены
+            let alive_vr = session_alive.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 1500];
+                while alive_vr.load(Ordering::Relaxed) {
+                    if video_sender.read(&mut buf).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            let alive_ar = session_alive.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 1500];
+                while alive_ar.load(Ordering::Relaxed) {
+                    if audio_sender.read(&mut buf).await.is_err() {
+                        break;
+                    }
+                }
+            });
 
-            // FIX (I): read-таски на sender теперь под общим флагом отмены
+            // ОДИН video-спавн (второй удалить!)
             let alive_v = session_alive.clone();
             let pc_v = pc.clone();
             let video_track_v = video_track.clone();
@@ -686,42 +726,8 @@ impl ScreenWebRTCServer {
                 }
                 let _ = pc_v.close().await;
             });
-            let alive_ar = session_alive.clone();
-            tokio::spawn(async move {
-                let mut buf = vec![0u8; 1500];
-                while alive_ar.load(Ordering::Relaxed) {
-                    if audio_sender.read(&mut buf).await.is_err() {
-                        break;
-                    }
-                }
-            });
 
-            // FIX (A): video-таска проверяет флаг и при выходе закрывает pc
-            let alive_v = session_alive.clone();
-            let pc_v = pc.clone();
-            let video_track_v = video_track.clone();
-            tokio::spawn(async move {
-                while alive_v.load(Ordering::Relaxed) {
-                    match video_rx.recv().await {
-                        Ok(h264_data) => {
-                            let fps_now = cfg_clone.fps.load(Ordering::Relaxed).clamp(1, 144);
-                            let sample = Sample {
-                                data: h264_data,
-                                duration: Duration::from_secs_f64(1.0 / fps_now as f64),
-                                ..Default::default()
-                            };
-                            if video_track_v.write_sample(&sample).await.is_err() {
-                                break;
-                            }
-                        }
-                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(_) => break,
-                    }
-                }
-                let _ = pc_v.close().await;
-            });
-
-            // FIX (A): audio-таска тоже под флагом отмены
+            // ОДИН audio-спавн
             let alive_a = session_alive.clone();
             let audio_track_a = audio_track.clone();
             tokio::spawn(async move {
