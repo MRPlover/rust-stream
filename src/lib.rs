@@ -16,7 +16,6 @@ use std::time::{Duration, Instant};
 
 use tokio::runtime::Runtime;
 use tokio::sync::broadcast;
-use tokio::task::JoinSet;
 
 use webrtc::api::interceptor_registry::register_default_interceptors;
 use webrtc::api::media_engine::{MediaEngine, MIME_TYPE_H264, MIME_TYPE_OPUS};
@@ -183,8 +182,10 @@ impl WindowCache {
                             .map(|wt| wt.to_lowercase().contains(&needle))
                             .unwrap_or(false)
                         {
-                            self.window_id = Some(w.id() as u64);
-                            break;
+                            if let Ok(id) = w.id() {
+                                self.window_id = Some(id as u64);
+                                break;
+                            }
                         }
                     }
                 }
@@ -192,15 +193,15 @@ impl WindowCache {
         }
 
         if let Some(id) = self.window_id {
-            // Ищем окно по id среди актуального списка
             if let Ok(wins) = Window::all() {
                 for w in wins {
-                    if w.id() as u64 == id {
-                        return w.capture_image().ok();
+                    if let Ok(wid) = w.id() {
+                        if wid as u64 == id {
+                            return w.capture_image().ok();
+                        }
                     }
                 }
             }
-            // Окно пропало — сбросим кэш, попробуем найти заново на следующем кадре
             self.window_id = None;
         }
         None
@@ -261,7 +262,7 @@ fn spawn_capture_and_encode_loop(cfg: Arc<StreamConfig>, tx: broadcast::Sender<B
         let mut cached_dst_h: u32 = 0;
         let mut dst_img_buf: Vec<u8> = Vec::new();
         let mut yuv_buf: Vec<u8> = Vec::new();
-        let mut owned_capture_buf: Vec<u8> = Vec::new();
+        let mut owned_capture_buf: Vec<u8> = Vec::with_capacity(0);
 
         while cfg.running.load(Ordering::Relaxed) {
             let target_fps = cfg.fps.load(Ordering::Relaxed).clamp(1, 144);
@@ -638,11 +639,13 @@ impl ScreenWebRTCServer {
             // Раньше audio-таска и read-таски жили вечно после Disconnected.
             let session_alive = Arc::new(AtomicBool::new(true));
             let session_alive_state = session_alive.clone();
+            let cfg_state = cfg_clone.clone();
+            let cfg_video = cfg_clone.clone();
 
             pc.on_peer_connection_state_change(Box::new(move |s: RTCPeerConnectionState| {
                 match s {
                     RTCPeerConnectionState::Connected => {
-                        let cfg_delayed = cfg_clone.clone();
+                        let cfg_delayed = cfg_state.clone();
                         tokio::spawn(async move {
                             tokio::time::sleep(Duration::from_millis(100)).await;
                             cfg_delayed.force_keyframe.store(true, Ordering::Relaxed);
@@ -651,7 +654,6 @@ impl ScreenWebRTCServer {
                     RTCPeerConnectionState::Failed
                     | RTCPeerConnectionState::Disconnected
                     | RTCPeerConnectionState::Closed => {
-                        // FIX (A): гасим все задачи сессии немедленно
                         session_alive_state.store(false, Ordering::Relaxed);
                     }
                     _ => {}
@@ -659,15 +661,30 @@ impl ScreenWebRTCServer {
                 Box::pin(async {})
             }));
 
+
             // FIX (I): read-таски на sender теперь под общим флагом отмены
-            let alive_vr = session_alive.clone();
+            let alive_v = session_alive.clone();
+            let pc_v = pc.clone();
+            let video_track_v = video_track.clone();
             tokio::spawn(async move {
-                let mut buf = vec![0u8; 1500];
-                while alive_vr.load(Ordering::Relaxed) {
-                    if video_sender.read(&mut buf).await.is_err() {
-                        break;
+                while alive_v.load(Ordering::Relaxed) {
+                    match video_rx.recv().await {
+                        Ok(h264_data) => {
+                            let fps_now = cfg_video.fps.load(Ordering::Relaxed).clamp(1, 144);
+                            let sample = Sample {
+                                data: h264_data,
+                                duration: Duration::from_secs_f64(1.0 / fps_now as f64),
+                                ..Default::default()
+                            };
+                            if video_track_v.write_sample(&sample).await.is_err() {
+                                break;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(_) => break,
                     }
                 }
+                let _ = pc_v.close().await;
             });
             let alive_ar = session_alive.clone();
             tokio::spawn(async move {
