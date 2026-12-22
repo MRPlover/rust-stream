@@ -8,6 +8,7 @@ use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 
 use std::fs::{File, OpenOptions};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread;
@@ -15,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use tokio::runtime::Runtime;
 use tokio::sync::broadcast;
+use tokio::task::JoinSet;
 
 use webrtc::api::interceptor_registry::register_default_interceptors;
 use webrtc::api::media_engine::{MediaEngine, MIME_TYPE_H264, MIME_TYPE_OPUS};
@@ -47,12 +49,14 @@ struct StreamConfig {
 
 /// Кэшированный доступ к Shared Memory без постоянных open/mmap
 struct ShmReader {
-    path: std::path::PathBuf,
+    path: PathBuf,
     file: Option<File>,
     mmap: Option<Mmap>,
     mapped_len: usize,
     last_frame_id: u64,
     scratch_buf: Vec<u8>,
+    // FIX (D): периодически переоткрываем файл, чтобы подхватить новый inode
+    last_reopen: Instant,
 }
 
 impl ShmReader {
@@ -64,12 +68,40 @@ impl ShmReader {
             mapped_len: 0,
             last_frame_id: 0,
             scratch_buf: Vec::new(),
+            last_reopen: Instant::now() - Duration::from_secs(10),
         }
     }
 
     fn read_frame(&mut self) -> Option<(u32, u32, &[u8])> {
+        // FIX (D): раз в секунду переоткрываем файл — если Unity пересоздал shm,
+        // старый mmap указывал бы на старый inode и «залипал».
+        if self.last_reopen.elapsed() > Duration::from_secs(1) {
+            self.last_reopen = Instant::now();
+            let reopened = OpenOptions::new().read(true).open(&self.path).ok();
+            match (reopened, self.file.as_ref()) {
+                (Some(new_file), Some(old_file)) => {
+                    let new_len = new_file.metadata().ok().map(|m| m.len()).unwrap_or(0);
+                    let old_len = old_file.metadata().ok().map(|m| m.len()).unwrap_or(0);
+                    if new_len != old_len || self.mmap.is_none() {
+                        self.file = Some(new_file);
+                        self.mmap = None;
+                        self.mapped_len = 0;
+                    }
+                }
+                (Some(new_file), None) => {
+                    self.file = Some(new_file);
+                    self.mmap = None;
+                    self.mapped_len = 0;
+                }
+                _ => {}
+            }
+        }
+
         if self.file.is_none() {
             self.file = OpenOptions::new().read(true).open(&self.path).ok();
+            if self.file.is_none() {
+                return None;
+            }
         }
         let file = self.file.as_ref()?;
         let file_len = file.metadata().ok()?.len() as usize;
@@ -101,7 +133,7 @@ impl ShmReader {
         }
         self.scratch_buf.copy_from_slice(&mmap[16..16 + expected_len]);
 
-        // Защита от tearing (перезаписи кадра со стороны Unity во время чтения)
+        // Защита от tearing
         let frame_id_after = u64::from_le_bytes(mmap[0..8].try_into().ok()?);
         if frame_id != frame_id_after {
             return None;
@@ -109,6 +141,69 @@ impl ShmReader {
 
         self.last_frame_id = frame_id;
         Some((w, h, &self.scratch_buf))
+    }
+}
+
+/// Кэш выбранного окна, чтобы не вызывать Window::all() каждый кадр
+struct WindowCache {
+    title: Option<String>,
+    window_id: Option<u64>,
+    last_refresh: Instant,
+}
+
+impl WindowCache {
+    fn new() -> Self {
+        Self {
+            title: None,
+            window_id: None,
+            last_refresh: Instant::now() - Duration::from_secs(10),
+        }
+    }
+
+    /// Возвращает захваченное изображение окна по кэшированному id,
+    /// обновляя кэш не чаще раза в секунду или при смене title-фильтра.
+    fn capture(&mut self, title: Option<&String>) -> Option<xcap::image::RgbaImage> {
+        let need_refresh = self.last_refresh.elapsed() > Duration::from_secs(1)
+            || self.title.as_deref() != title.map(|s| s.as_str())
+            || self.window_id.is_none();
+
+        if need_refresh {
+            self.last_refresh = Instant::now();
+            self.title = title.cloned();
+            self.window_id = None;
+
+            if let Some(t) = title {
+                let needle = t.to_lowercase();
+                if let Ok(wins) = Window::all() {
+                    for w in wins {
+                        if w.is_minimized().unwrap_or(true) {
+                            continue;
+                        }
+                        if w.title()
+                            .map(|wt| wt.to_lowercase().contains(&needle))
+                            .unwrap_or(false)
+                        {
+                            self.window_id = Some(w.id() as u64);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(id) = self.window_id {
+            // Ищем окно по id среди актуального списка
+            if let Ok(wins) = Window::all() {
+                for w in wins {
+                    if w.id() as u64 == id {
+                        return w.capture_image().ok();
+                    }
+                }
+            }
+            // Окно пропало — сбросим кэш, попробуем найти заново на следующем кадре
+            self.window_id = None;
+        }
+        None
     }
 }
 
@@ -128,7 +223,6 @@ impl VideoEncoder {
             .enable_skip_frame(false)
             .usage_type(UsageType::ScreenContentRealTime)
             .rate_control_mode(RateControlMode::Bitrate);
-
 
         let inner = Encoder::with_api_config(openh264::OpenH264API::from_source(), config)
             .map_err(|e| format!("Encoder init error: {e:?}"))?;
@@ -155,15 +249,14 @@ impl VideoEncoder {
     }
 }
 
-
 fn spawn_capture_and_encode_loop(cfg: Arc<StreamConfig>, tx: broadcast::Sender<Bytes>) {
     thread::spawn(move || {
         let mut fallback_monitor: Option<Monitor> = None;
         let mut resizer = fr::Resizer::new();
         let mut shm_reader = ShmReader::new();
+        let mut window_cache = WindowCache::new();
         let mut encoder: Option<VideoEncoder> = None;
 
-        // Переиспользуемые буферы под целевое разрешение (0 аллокаций в цикле)
         let mut cached_dst_w: u32 = 0;
         let mut cached_dst_h: u32 = 0;
         let mut dst_img_buf: Vec<u8> = Vec::new();
@@ -180,7 +273,7 @@ fn spawn_capture_and_encode_loop(cfg: Arc<StreamConfig>, tx: broadcast::Sender<B
                 continue;
             }
 
-            // 1. Захват кадра (Zero-copy из SHM или захват окна/экрана)
+            // 1. Захват кадра
             let frame_data: Option<(u32, u32, &[u8])> = if cfg.use_shared_memory.load(Ordering::Relaxed) {
                 match shm_reader.read_frame() {
                     Some(data) => Some(data),
@@ -191,19 +284,9 @@ fn spawn_capture_and_encode_loop(cfg: Arc<StreamConfig>, tx: broadcast::Sender<B
                 }
             } else {
                 let title_filter = cfg.window_title.read().ok().and_then(|g| g.clone());
-                let captured = if let Some(ref title_sub) = title_filter {
-                    let needle = title_sub.to_lowercase();
-                    Window::all()
-                        .ok()
-                        .and_then(|wins| {
-                            wins.into_iter().find(|w| {
-                                !w.is_minimized().unwrap_or(true)
-                                    && w.title()
-                                        .map(|t| t.to_lowercase().contains(&needle))
-                                        .unwrap_or(false)
-                            })
-                        })
-                        .and_then(|w| w.capture_image().ok())
+                let captured = if title_filter.is_some() {
+                    // FIX (B): окно ищем через кэш, а не Window::all() каждый кадр
+                    window_cache.capture(title_filter.as_ref())
                 } else {
                     if fallback_monitor.is_none() {
                         fallback_monitor = Monitor::all()
@@ -232,7 +315,6 @@ fn spawn_capture_and_encode_loop(cfg: Arc<StreamConfig>, tx: broadcast::Sender<B
                 None => continue,
             };
 
-            // Вычисление чётных выходных размеров
             let max_w = cfg.max_width.load(Ordering::Relaxed).clamp(320, 3840);
             let (dst_w, dst_h) = if src_w > max_w {
                 let ratio = max_w as f32 / src_w as f32;
@@ -243,7 +325,6 @@ fn spawn_capture_and_encode_loop(cfg: Arc<StreamConfig>, tx: broadcast::Sender<B
 
             let target_bitrate = cfg.bitrate_bps.load(Ordering::Relaxed);
 
-            // Реаллокация буферов и энкодера ТОЛЬКО при смене разрешения/битрейта
             if encoder.is_none()
                 || cached_dst_w != dst_w
                 || cached_dst_h != dst_h
@@ -264,7 +345,7 @@ fn spawn_capture_and_encode_loop(cfg: Arc<StreamConfig>, tx: broadcast::Sender<B
                 }
             }
 
-            // 2. SIMD-масштабирование (если src == dst, передаём напрямую без ресайза)
+            // 2. Масштабирование
             let resized_slice: &[u8] = if src_w == dst_w && src_h == dst_h {
                 rgba_slice
             } else {
@@ -299,7 +380,7 @@ fn spawn_capture_and_encode_loop(cfg: Arc<StreamConfig>, tx: broadcast::Sender<B
                 &dst_img_buf
             };
 
-            // 3. Конвертация RGBA -> YUV420p напрямую в переиспользуемый yuv_buf
+            // 3. RGBA -> YUV420p
             let w_usize = dst_w as usize;
             let h_usize = dst_h as usize;
             let y_len = w_usize * h_usize;
@@ -337,7 +418,7 @@ fn spawn_capture_and_encode_loop(cfg: Arc<StreamConfig>, tx: broadcast::Sender<B
                 (w_usize, w_usize / 2, w_usize / 2),
             );
 
-            // 4. Кодирование H.264 и отправка
+            // 4. Кодирование H.264
             if let Some(ref mut enc) = encoder {
                 let force_idr = cfg.force_keyframe.swap(false, Ordering::Relaxed);
                 if let Some(packet) = enc.encode(&yuv_source, force_idr) {
@@ -350,10 +431,8 @@ fn spawn_capture_and_encode_loop(cfg: Arc<StreamConfig>, tx: broadcast::Sender<B
                 thread::sleep(frame_duration - elapsed);
             }
         }
-
     });
 }
-
 
 #[pyclass]
 pub struct ScreenWebRTCServer {
@@ -404,14 +483,12 @@ impl ScreenWebRTCServer {
         })
     }
 
-    /// Отправка готового Opus-пакета (20 мс) из Python в аудиодорожку WebRTC
     pub fn push_audio_opus(&self, opus_packet: &[u8]) {
         if self.audio_tx.receiver_count() > 0 && !opus_packet.is_empty() {
             let _ = self.audio_tx.send(Bytes::copy_from_slice(opus_packet));
         }
     }
 
-    /// Неблокирующее чтение всех накопленных команд управления из DataChannel
     pub fn poll_control_messages(&self) -> Vec<String> {
         let mut messages = Vec::new();
         while let Some(msg) = self.control_queue.pop() {
@@ -506,10 +583,10 @@ impl ScreenWebRTCServer {
             let config = RTCConfiguration {
                 ice_servers: vec![RTCIceServer {
                     urls: vec![
-                            "stun:stun.l.google.com:19302".to_owned(),
-                            "stun:stun1.l.google.com:19302".to_owned(),
-                            "stun:stun2.l.google.com:19302".to_owned()
-                            ],
+                        "stun:stun.l.google.com:19302".to_owned(),
+                        "stun:stun1.l.google.com:19302".to_owned(),
+                        "stun:stun2.l.google.com:19302".to_owned(),
+                    ],
                     ..Default::default()
                 }],
                 ..Default::default()
@@ -540,6 +617,7 @@ impl ScreenWebRTCServer {
             let audio_sender = pc
                 .add_track(Arc::clone(&audio_track) as Arc<dyn TrackLocal + Send + Sync>)
                 .await?;
+
             pc.on_data_channel(Box::new(move |dc| {
                 let q = queue_clone.clone();
                 Box::pin(async move {
@@ -556,41 +634,57 @@ impl ScreenWebRTCServer {
             pc.set_remote_description(offer).await?;
             cfg_clone.force_keyframe.store(true, Ordering::Relaxed);
 
-            tokio::spawn(async move {
-                let mut buf = vec![0u8; 1500];
-                while video_sender.read(&mut buf).await.is_ok() {}
-            });
-            tokio::spawn(async move {
-                let mut buf = vec![0u8; 1500];
-                while audio_sender.read(&mut buf).await.is_ok() {}
-            });
-
-            let connected = Arc::new(AtomicBool::new(true));
-            let connected_state = connected.clone();
-            let cfg_state = cfg_clone.clone();
+            // FIX (A): единый флаг отмены для всех фоновых задач сессии.
+            // Раньше audio-таска и read-таски жили вечно после Disconnected.
+            let session_alive = Arc::new(AtomicBool::new(true));
+            let session_alive_state = session_alive.clone();
 
             pc.on_peer_connection_state_change(Box::new(move |s: RTCPeerConnectionState| {
-                if s == RTCPeerConnectionState::Connected {
-                    let cfg_delayed = cfg_state.clone();
-                    tokio::spawn(async move {
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                        cfg_delayed.force_keyframe.store(true, Ordering::Relaxed);
-                    });
-                } else if matches!(
-                    s,
+                match s {
+                    RTCPeerConnectionState::Connected => {
+                        let cfg_delayed = cfg_clone.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            cfg_delayed.force_keyframe.store(true, Ordering::Relaxed);
+                        });
+                    }
                     RTCPeerConnectionState::Failed
-                        | RTCPeerConnectionState::Disconnected
-                        | RTCPeerConnectionState::Closed
-                ) {
-                    connected_state.store(false, Ordering::Relaxed);
+                    | RTCPeerConnectionState::Disconnected
+                    | RTCPeerConnectionState::Closed => {
+                        // FIX (A): гасим все задачи сессии немедленно
+                        session_alive_state.store(false, Ordering::Relaxed);
+                    }
+                    _ => {}
                 }
                 Box::pin(async {})
             }));
 
-            let conn_v = connected.clone();
-            let pc_v = pc.clone();
+            // FIX (I): read-таски на sender теперь под общим флагом отмены
+            let alive_vr = session_alive.clone();
             tokio::spawn(async move {
-                while conn_v.load(Ordering::Relaxed) {
+                let mut buf = vec![0u8; 1500];
+                while alive_vr.load(Ordering::Relaxed) {
+                    if video_sender.read(&mut buf).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            let alive_ar = session_alive.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 1500];
+                while alive_ar.load(Ordering::Relaxed) {
+                    if audio_sender.read(&mut buf).await.is_err() {
+                        break;
+                    }
+                }
+            });
+
+            // FIX (A): video-таска проверяет флаг и при выходе закрывает pc
+            let alive_v = session_alive.clone();
+            let pc_v = pc.clone();
+            let video_track_v = video_track.clone();
+            tokio::spawn(async move {
+                while alive_v.load(Ordering::Relaxed) {
                     match video_rx.recv().await {
                         Ok(h264_data) => {
                             let fps_now = cfg_clone.fps.load(Ordering::Relaxed).clamp(1, 144);
@@ -599,7 +693,7 @@ impl ScreenWebRTCServer {
                                 duration: Duration::from_secs_f64(1.0 / fps_now as f64),
                                 ..Default::default()
                             };
-                            if video_track.write_sample(&sample).await.is_err() {
+                            if video_track_v.write_sample(&sample).await.is_err() {
                                 break;
                             }
                         }
@@ -610,9 +704,11 @@ impl ScreenWebRTCServer {
                 let _ = pc_v.close().await;
             });
 
-            let conn_a = connected.clone();
+            // FIX (A): audio-таска тоже под флагом отмены
+            let alive_a = session_alive.clone();
+            let audio_track_a = audio_track.clone();
             tokio::spawn(async move {
-                while conn_a.load(Ordering::Relaxed) {
+                while alive_a.load(Ordering::Relaxed) {
                     match audio_rx.recv().await {
                         Ok(opus_data) => {
                             let sample = Sample {
@@ -620,7 +716,7 @@ impl ScreenWebRTCServer {
                                 duration: Duration::from_millis(20),
                                 ..Default::default()
                             };
-                            if audio_track.write_sample(&sample).await.is_err() {
+                            if audio_track_a.write_sample(&sample).await.is_err() {
                                 break;
                             }
                         }
