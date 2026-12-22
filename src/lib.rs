@@ -631,25 +631,6 @@ impl ScreenWebRTCServer {
                 })
             }));
 
-            pc.on_peer_connection_state_change(Box::new(move |s: RTCPeerConnectionState| {
-                match s {
-                    RTCPeerConnectionState::Connected => {
-                        let cfg_delayed = cfg_state.clone();
-                        tokio::spawn(async move {
-                            tokio::time::sleep(Duration::from_millis(100)).await;
-                            cfg_delayed.force_keyframe.store(true, Ordering::Relaxed);
-                        });
-                    }
-                    RTCPeerConnectionState::Failed
-                    | RTCPeerConnectionState::Disconnected
-                    | RTCPeerConnectionState::Closed => {
-                        session_alive_state.store(false, Ordering::Relaxed);
-                    }
-                    _ => {}
-                }
-                Box::pin(async {})
-            }));
-
 
             let offer = RTCSessionDescription::offer(sdp)?;
             pc.set_remote_description(offer).await?;

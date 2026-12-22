@@ -1,6 +1,6 @@
 [package]
 name = "rust-video-stream"
-version = "0.1.20"
+version = "0.1.21"
 edition = "2021"
 description = "High-FPS Windows DXGI screen capture and WebRTC H.264 streamer for Python"
 readme = "README.md"
