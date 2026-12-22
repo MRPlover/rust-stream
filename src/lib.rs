@@ -361,7 +361,7 @@ fn spawn_capture_and_encode_loop(cfg: Arc<StreamConfig>, tx: broadcast::Sender<B
                         &src_img,
                         &mut dst_img,
                         &fr::ResizeOptions::new()
-                            .resize_alg(fr::ResizeAlg::Bilinear)
+                            .resize_alg(fr::ResizeAlg::Nearest)
                             .use_alpha(false),
                     )
                     .is_err()
