@@ -1,3 +1,7 @@
+<div align="right">
+  <b>English</b> | <a href="README.ru.md">Русский</a>
+</div>
+
 # rust-video-stream
 
 [![PyPI version](https://img.shields.io/pypi/v/rust-video-stream.svg)](https://pypi.org/project/rust-video-stream/)
