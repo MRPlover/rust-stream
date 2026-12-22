@@ -55,7 +55,6 @@ struct ShmReader {
     mapped_len: usize,
     last_frame_id: u64,
     scratch_buf: Vec<u8>,
-    // FIX (D): периодически переоткрываем файл, чтобы подхватить новый inode
     last_reopen: Instant,
 }
 
@@ -69,7 +68,6 @@ impl ShmReader {
             last_frame_id: 0,
             scratch_buf: Vec::new(),
             last_reopen: Instant::now() - Duration::from_secs(10),
-            window_id: RwLock::new(None),
         }
     }
 
@@ -456,7 +454,7 @@ impl ScreenWebRTCServer {
             .unwrap_or_default()
     }
 
-    
+
     #[new]
     #[pyo3(signature = (fps=60, max_width=1920, quality=80, window_title=None, use_shared_memory=false))]
     pub fn new(
@@ -477,6 +475,7 @@ impl ScreenWebRTCServer {
             running: AtomicBool::new(true),
             force_keyframe: AtomicBool::new(true),
             window_title: RwLock::new(window_title),
+            window_id: RwLock::new(None),          
             use_shared_memory: AtomicBool::new(use_shared_memory),
         });
 
